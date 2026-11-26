@@ -1,0 +1,22 @@
+# compiled C code (each user builds it with make)
+*.o
+*.so
+c_code/ephsta
+
+# data and results
+*.fits
+*.pkl
+*.npz
+*.dat
+analysis/
+
+# Python / Jupyter / Mac clutter
+__pycache__/
+.ipynb_checkpoints/
+.DS_Store
+
+# LaTeX by-products
+*.aux
+*.log
+*.toc
+*.out
