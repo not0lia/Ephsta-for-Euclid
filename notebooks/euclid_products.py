@@ -26,6 +26,17 @@ analysis are centred on the target, not on the cutout centre.
 As a cross-check the position is also computed from ORIG_RA / ORIG_DEC with
 the cutout's WCS (only meaningful for the older, cutout-frame convention).
 If X_CENTER / Y_CENTER are missing the WCS position is used instead.
+
+The four products of a dither are NOT always on the same pixel grid: in some
+extractions sci/bkg are 60" (604 px) cutouts while rms/flg are 25" (252 px)
+cutouts, each with its own X_CENTER / XSHIFT. find_dithers measures each
+product's offset from the science grid and load_product returns every product
+on the science grid (NaN, or the INVALID flag, where a product has no data),
+so stamps can always be cut with the science-image pixel coordinates.
+
+Dithers whose target lies on (or within a few pixels of) the quadrant edge
+have a truncated star; find_dithers reports the distance to the edge
+(edge_px) and drop_edge_dithers removes them.
 """
 
 import glob
@@ -54,6 +65,39 @@ HEADER_KEYS = ("CCDID", "QUADID", "GAIN", "RDNOISE", "EXPTIME", "BUNIT",
 
 
 POSITION_TOL = 0.5     # px
+
+# VIS flag map bits (Euclid DPDD, "Vis Flag Map Product"). INVALID (bit 0) is
+# the VIS combination of HOT, COLD, SAT, COSMIC, GHOST, BAD_COLUMN,
+# BAD_CLUSTER, OVRCOL, CHARINJ, SATXTALKGHOST, ADCMAX and NO_DATA. Bits 18
+# (STARSIGNAL), 23 (STITCHBLOCK) and 24 (OBJECTS: pixel inside a detected
+# source) are informational: in a bulge field OBJECTS is set on more than half
+# the pixels, including the target, so "flag != 0" must never be used as a
+# bad-pixel mask.
+VIS_FLAGS = {0: "INVALID", 1: "HOT", 2: "COLD", 3: "SAT", 4: "COSMIC", 5: "GHOST",
+             6: "QUADEDGE", 7: "BAD_COLUMN", 8: "BAD_CLUSTER", 9: "CR_REGION",
+             12: "OVRCOL", 15: "CHARINJ", 17: "SATXTALKGHOST", 18: "STARSIGNAL",
+             21: "ADCMAX", 22: "NO_DATA", 23: "STITCHBLOCK", 24: "OBJECTS"}
+BAD_FLAG_BITS = (0,)           # bits that make a pixel unusable
+
+
+def bad_pixel_mask(flg, bits=BAD_FLAG_BITS):
+    """True where any of `bits` is set in the flag map `flg` (int array)."""
+    flg = np.asarray(flg).astype(np.int64)
+    mask = np.zeros(flg.shape, bool)
+    for b in bits:
+        mask |= (flg >> b) & 1 == 1
+    return mask
+
+
+def flag_summary(flg):
+    """{flag name: fraction of pixels} for the bits set anywhere in `flg`."""
+    flg = np.asarray(flg).astype(np.int64)
+    out = {}
+    for b in range(32):
+        m = (flg >> b) & 1 == 1
+        if m.any():
+            out[VIS_FLAGS.get(b, f"bit{b}")] = float(m.mean())
+    return out
 
 
 def _target_position(h, sci_path, shape):
@@ -146,6 +190,30 @@ def find_dithers(target_dir):
         row["X_CENTER"], row["Y_CENTER"], row["pos_source"], row["pos_check_px"] = _target_position(h, sci, (ny, nx))
         row["offset_from_centre_x"] = row["X_CENTER"] - (nx - 1) / 2.0
         row["offset_from_centre_y"] = row["Y_CENTER"] - (ny - 1) / 2.0
+        row["sci_shape"] = (ny, nx)
+        # distance (px) from the target to the nearest edge of the science cutout;
+        # when the cutout was shifted (XSHIFT/YSHIFT != 0) that edge is the quadrant edge
+        row["edge_px"] = min(row["X_CENTER"], nx - 1 - row["X_CENTER"], row["Y_CENTER"], ny - 1 - row["Y_CENTER"])
+        # grid of the other products: product pixel (i, j) = science pixel (i + dx, j + dy)
+        cover = row["edge_px"]
+        for p in PRODUCTS[1:]:
+            row[f"{p}_dx"] = row[f"{p}_dy"] = 0
+            row[f"{p}_shape"] = None
+            if row[p] is None:
+                continue
+            hp = fits.getheader(row[p])
+            pny, pnx = hp.get("NAXIS2"), hp.get("NAXIS1")
+            row[f"{p}_shape"] = (pny, pnx)
+            if (pny, pnx) == (ny, nx) and hp.get("X_CENTER") == h.get("X_CENTER") and hp.get("Y_CENTER") == h.get("Y_CENTER"):
+                continue
+            xp, yp, _, _ = _target_position(hp, row[p], (pny, pnx))
+            dx, dy = row["X_CENTER"] - xp, row["Y_CENTER"] - yp
+            if abs(dx - round(dx)) > 0.01 or abs(dy - round(dy)) > 0.01:
+                raise ValueError(f"dither {row['dither']}: the {p} map is offset from the science image by "
+                                 f"({dx:.3f}, {dy:.3f}) px, not a whole number of pixels")
+            row[f"{p}_dx"], row[f"{p}_dy"] = int(round(dx)), int(round(dy))
+            cover = min(cover, xp, pnx - 1 - xp, yp, pny - 1 - yp)
+        row["edge_px_all"] = cover      # same, for the smallest of the four products
         rows.append(row)
 
     df = pd.DataFrame(rows).sort_values("dither").set_index("dither", drop=False)
@@ -155,7 +223,31 @@ def find_dithers(target_dir):
     missing = [(d, p) for d in df.index for p in PRODUCTS if df.at[d, p] is None]
     for d, p in missing:
         print(f"WARNING: dither {d} has no {p} file")
+    for p in PRODUCTS[1:]:
+        other = df[df[f"{p}_shape"].notna() & (df[f"{p}_shape"] != df["sci_shape"])]
+        if len(other):
+            print(f"NOTE: the {p} maps are not on the science grid ({p} {sorted(set(other[f'{p}_shape']))} px, "
+                  f"sci {sorted(set(other['sci_shape']))} px); load_product puts them on the science grid. "
+                  f"Area around the target covered by all products: +-{df['edge_px_all'].median():.0f} px "
+                  f"(median over dithers).")
     return df
+
+
+def drop_edge_dithers(dithers, half, verbose=True):
+    """
+    Remove the dithers whose target is closer than `half` px to the edge of
+    any of its products (so a (2*half+1) px stamp would not fit). When the
+    science cutout itself is cut, the target is on the quadrant edge and its
+    star is truncated: those dithers cannot be fitted.
+    """
+    bad = dithers[dithers["edge_px_all"] < half]
+    if verbose and len(bad):
+        for d, r in bad.iterrows():
+            where = ("on the quadrant edge: the star is truncated" if r["edge_px"] < half
+                     else "outside the rms/flag maps")
+            print(f"Dither {d} dropped: target {r['edge_px']:.1f} px from the science-cutout edge "
+                  f"({r['edge_px_all']:.1f} px for the smallest product), {where}.")
+    return dithers.drop(bad.index)
 
 
 def check_target_positions(dithers, search_radius=20, box=2, tol_px=0.3, verbose=True):
@@ -169,38 +261,52 @@ def check_target_positions(dithers, search_radius=20, box=2, tol_px=0.3, verbose
     same in every dither, to within the centroiding error. Returns a
     DataFrame with each dither's deviation (px) from the median offset.
     """
+    pad = search_radius + 3 * box + 10      # the image is padded with NaN so stars near an edge do not crash
+
     def centroid(img, x, y):
-        ix, iy = int(round(x)), int(round(y))
+        ix, iy = int(round(x)) + pad, int(round(y)) + pad
         for _ in range(3):      # walk to the local peak
             c = img[iy - box:iy + box + 1, ix - box:ix + box + 1]
+            if not np.isfinite(c).any():
+                return np.nan, np.nan
             j, i = np.unravel_index(np.nanargmax(c), c.shape)
             ix, iy = ix + i - box, iy + j - box
         c = img[iy - box:iy + box + 1, ix - box:ix + box + 1]
-        c = np.clip(c - np.nanmedian(img), 0, None)
+        if (~np.isfinite(c)).sum() > c.size // 4:      # star cut by the edge: no reliable centroid
+            return np.nan, np.nan
+        c = np.clip(np.nan_to_num(c - np.nanmedian(img), nan=0.0), 0, None)
         yy, xx = np.mgrid[-box:box + 1, -box:box + 1]
-        return ix + (c * xx).sum() / c.sum(), iy + (c * yy).sum() / c.sum()
+        return ix - pad + (c * xx).sum() / c.sum(), iy - pad + (c * yy).sum() / c.sum()
 
-    rows, ref = [], None
-    for d, row in dithers.iterrows():
+    # reference star picked in the dither whose target is farthest from the cutout edge
+    order = list(dithers.index)
+    if "edge_px" in dithers.columns:
+        order.sort(key=lambda d: -dithers.at[d, "edge_px"])
+    rows, ref = {}, None
+    for d in order:
+        row = dithers.loc[d]
         h = fits.getheader(row["sci"])
-        img = np.nan_to_num(fits.getdata(row["sci"]).astype(float), nan=np.nanmedian(fits.getdata(row["sci"])))
+        img = np.pad(fits.getdata(row["sci"]).astype(float), pad, constant_values=np.nan)
         cd = WCS(h).pixel_scale_matrix * 3600.0
         xt, yt = float(row["X_CENTER"]), float(row["Y_CENTER"])
         if ref is None:
             ny, nx = img.shape
-            yy, xx = np.mgrid[0:ny, 0:nx]
+            yy, xx = np.mgrid[0:ny, 0:nx] - pad
             r = np.hypot(xx - xt, yy - yt)
-            m = np.where((r <= search_radius) & (r > 3), img, -np.inf)
+            m = np.where((r <= search_radius) & (r > 3) & np.isfinite(img), img, -np.inf)
             jy, jx = np.unravel_index(np.argmax(m), m.shape)
-            cx, cy = centroid(img, jx, jy)
+            cx, cy = centroid(img, jx - pad, jy - pad)
             ref = cd @ np.array([cx - xt, cy - yt])      # sky offset of the reference star, arcsec
         dx, dy = np.linalg.solve(cd, ref)
         cx, cy = centroid(img, xt + dx, yt + dy)
-        rows.append(dict(dither=d, star_dx=cx - xt, star_dy=cy - yt, **dict(zip(("star_dE", "star_dN"),
-                                                                                  cd @ np.array([cx - xt, cy - yt])))))
-    t = pd.DataFrame(rows).set_index("dither")
+        rows[d] = dict(dither=d, star_dx=cx - xt, star_dy=cy - yt, **dict(zip(("star_dE", "star_dN"),
+                                                                              cd @ np.array([cx - xt, cy - yt]))))
+    t = pd.DataFrame([rows[d] for d in dithers.index]).set_index("dither")
     scale = np.sqrt(abs(np.linalg.det(cd)))
     t["deviation_px"] = np.hypot(t["star_dE"] - t["star_dE"].median(), t["star_dN"] - t["star_dN"].median()) / scale
+    lost = list(t.index[t["deviation_px"].isna()])
+    if verbose and lost:
+        print(f"Reference star not measurable (off the cutout) in dithers {lost}")
     if verbose:
         print(f"Reference star at ({t['star_dx'].median():.2f}, {t['star_dy'].median():.2f}) px from the target; "
               f"its offset varies by {t['deviation_px'].std():.3f} px rms between dithers (max {t['deviation_px'].max():.3f} px).")
@@ -243,7 +349,28 @@ def psf_columns(psf_table):
             if c.startswith("psf") and isinstance(psf_table[c].iloc[0], np.ndarray)]
 
 
-def match_psfs(dithers, psf_table, column="psf ra/dec", normalize=False):
+def _psf_ok(p):
+    p = np.asarray(p, dtype=float) if p is not None else None
+    return p is not None and p.ndim == 2 and np.isfinite(p).all() and p.sum() > 0
+
+
+def pick_psf_column(psf_table, preferred=("psf ra/dec", "psf quadrant", "psf all quadrants"), verbose=True):
+    """
+    First PSF column in `preferred` whose PSFs are all valid (finite, positive
+    sum). Some extractions have 'psf ra/dec' filled with zeros for every
+    dither; 'psf quadrant' is then used.
+    """
+    for c in preferred:
+        if c in psf_table.columns and all(_psf_ok(p) for p in psf_table[c]):
+            if verbose and c != preferred[0]:
+                bad = [c0 for c0 in preferred[:preferred.index(c)] if c0 in psf_table.columns]
+                print(f"NOTE: PSFs.pkl column(s) {bad} are empty (all zeros / None) for at least one dither; "
+                      f"using '{c}'")
+            return c
+    raise ValueError(f"no PSF column of PSFs.pkl has valid PSFs for every dither: {psf_columns(psf_table)}")
+
+
+def match_psfs(dithers, psf_table, column="auto", normalize=False):
     """
     Match each dither with its PSF, by science file name.
 
@@ -251,7 +378,11 @@ def match_psfs(dithers, psf_table, column="psf ra/dec", normalize=False):
     ----------
     dithers : DataFrame from find_dithers
     psf_table : DataFrame from load_psf_table
-    column : which PSF version to use (see psf_columns)
+    column : which PSF version to use (see psf_columns); "auto" = the first
+        valid one of 'psf ra/dec', 'psf quadrant', 'psf all quadrants'
+        (pick_psf_column). An explicit column with an empty (all-zero) PSF
+        raises an error rather than returning a PSF that would make every fit
+        meaningless.
     normalize : if True, rescale each PSF to sum to 1. The extractor's PSFs
         sum to ~0.95-0.97 (21x21 stamps), so with normalize=False the fitted
         total flux is the flux inside the PSF stamp.
@@ -260,6 +391,8 @@ def match_psfs(dithers, psf_table, column="psf ra/dec", normalize=False):
     -------
     dict {dither: 2D float64 array}
     """
+    if column == "auto":
+        column = pick_psf_column(psf_table)
     if column not in psf_table.columns:
         raise KeyError(f"PSF column '{column}' not in the table; available: {psf_columns(psf_table)}")
     by_name = {os.path.basename(f): i for i, f in enumerate(psf_table["filename"])}
@@ -270,6 +403,10 @@ def match_psfs(dithers, psf_table, column="psf ra/dec", normalize=False):
         if i is None:
             missing.append(d)
             continue
+        if not _psf_ok(psf_table[column].iloc[i]):
+            ok = [c for c in psf_columns(psf_table) if _psf_ok(psf_table[c].iloc[i])]
+            raise ValueError(f"dither {d}: the '{column}' PSF in PSFs.pkl is empty (all zeros, None or not finite); "
+                             f"valid columns for this dither: {ok}. Use column='auto' or one of these.")
         psf = np.array(psf_table[column].iloc[i], dtype=np.float64)
         if psf.ndim != 2 or psf.shape[0] != psf.shape[1]:
             raise ValueError(f"dither {d}: PSF has shape {psf.shape}, expected a square 2D array")
@@ -355,19 +492,49 @@ def cutout_centre(row, shift_px=(0, 0)):
     return ix, iy, float(row["X_CENTER"]) - ix, float(row["Y_CENTER"]) - iy
 
 
-def cut_stamp(image, ix, iy, half):
-    """(2*half+1) square cut out of `image`, centred on pixel (ix, iy)."""
+def cut_stamp(image, ix, iy, half, dtype=np.float64, allow_missing=False):
+    """
+    (2*half+1) square cut out of `image`, centred on pixel (ix, iy).
+    With the products from load_product (all on the science grid), a stamp
+    that reaches outside the area covered by the rms/flag maps contains NaN:
+    an error is raised unless allow_missing=True (e.g. for display).
+    """
     ny, nx = image.shape
     if ix - half < 0 or iy - half < 0 or ix + half >= nx or iy + half >= ny:
         raise ValueError(f"a {2*half+1} px stamp around ({ix}, {iy}) falls outside the {nx} x {ny} cutout")
-    return np.ascontiguousarray(image[iy - half: iy + half + 1, ix - half: ix + half + 1], dtype=np.float64)
+    st = np.ascontiguousarray(image[iy - half: iy + half + 1, ix - half: ix + half + 1], dtype=dtype)
+    if not allow_missing and np.issubdtype(st.dtype, np.floating) and np.isnan(st).any():
+        raise ValueError(f"the {2*half+1} px stamp around ({ix}, {iy}) reaches outside the area covered by this "
+                         f"product ({int(np.isnan(st).sum())} px without data); use a smaller stamp")
+    return st
 
 
-def load_product(row, product):
+def load_product(row, product, on_sci_grid=True):
+    """
+    One product of a dither. With on_sci_grid=True (default) it is returned
+    on the science image's pixel grid, whatever its own cutout size, so the
+    same (ix, iy) works for every product: pixels the product does not cover
+    are NaN (sci/bkg/rms, float64) or have the INVALID bit set (flg, int64).
+    """
     path = row[product]
     if path is None:
         raise FileNotFoundError(f"dither {row['dither']} has no {product} file")
-    return fits.getdata(path).astype(np.float64)
+    data = fits.getdata(path)
+    data = data.astype(np.int64) if product == "flg" else data.astype(np.float64)
+    if not on_sci_grid or product == "sci" or row.get(f"{product}_shape") is None:
+        return data
+    ny, nx = row["sci_shape"]
+    dx, dy = int(row[f"{product}_dx"]), int(row[f"{product}_dy"])
+    if data.shape == (ny, nx) and dx == 0 and dy == 0:
+        return data
+    out = np.full((ny, nx), 1 if product == "flg" else np.nan, dtype=data.dtype)
+    pny, pnx = data.shape
+    # science pixel (x, y) = product pixel (x - dx, y - dy)
+    x0, y0 = max(dx, 0), max(dy, 0)
+    x1, y1 = min(dx + pnx, nx), min(dy + pny, ny)
+    if x1 > x0 and y1 > y0:
+        out[y0:y1, x0:x1] = data[y0 - dy:y1 - dy, x0 - dx:x1 - dx]
+    return out
 
 
 # ---------------------------------------------------------------------------

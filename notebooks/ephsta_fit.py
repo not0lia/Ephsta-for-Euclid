@@ -158,10 +158,11 @@ def prepare_dither(d, row, dither_dir, psf, background, settings, clean_previous
 # The three fits
 # ---------------------------------------------------------------------------
 
-def fit_1star(lib, image, psf, h_s, background, aper_rad):
+def fit_1star_cg(lib, image, psf, h_s, background, aper_rad):
     """
-    1-star fit on the sky-subtracted cutout (quick fix: One_star_fit_python
-    does not fit or subtract the sky itself).
+    cg() 1-star fit on the sky-subtracted cutout (One_star_fit_python does not
+    fit or subtract the sky itself). Used as the starting point of fit_1star,
+    and for the 1-star fit with the 2-star sky (section 11.1).
 
     The sky is subtracted from the array given to One_star_fit_python (and to
     cg), with the library's own background set to 0, so the photocentre and
@@ -184,6 +185,24 @@ def fit_1star(lib, image, psf, h_s, background, aper_rad):
     chi2 = pure_chi2(lib, model, img, aper_rad)
     return dict(chi2=float(chi2), xcg=cgx.value, ycg=cgy.value, tf=tf.value, model=model, residual=img - model,
                 background=float(background))
+
+
+def fit_1star(lib, image, psf, h_s, background, aper_rad):
+    """
+    The 1-star fit: least squares (TRF) on the photocentre, total flux AND
+    sky (pc.fit_1star_free_sky), as for the 1-star fits of the simulations.
+    It starts from the cg() photocentre and aperture flux of the cutout with
+    the background estimate subtracted (fit_1star_cg) and from that background.
+    Same residuals, noise model and aperture as the 2- and 3-star fits, so its
+    chi2 is comparable with theirs; it counts 4 parameters in BIC/AICc.
+    """
+    start = fit_1star_cg(lib, image, psf, h_s, background, aper_rad)
+    img = np.ascontiguousarray(image, dtype=np.float64)
+    f = pc.fit_1star_free_sky(lib.lib, img, psf, h_s, aper_rad,
+                              (start["xcg"], start["ycg"], start["tf"], float(background)))
+    return dict(chi2=f["chi2"], xcg=f["xcg"], ycg=f["ycg"], tf=f["tf"], sky=f["sky"], model=f["model"],
+                residual=f["residual"], background=float(background), success=f["success"], at_bound=f["at_bound"],
+                cg_start=start)
 
 
 def fit_2star(lib, dither_dir, names, name):
@@ -357,6 +376,7 @@ def _run_dither(lib, d, row, dither_dir, psf, background, settings, clean_previo
     name = ep.dither_name(d)
 
     s1 = fit_1star(lib, image, psf, h_s, background, aper)
+    lib.set_globals(image, psf, settings, prep["gain"], prep["ron"])
     fits.writeto(f"{name}_1star_model.fits", s1["model"].astype(np.float32), overwrite=True)
     fits.writeto(f"{name}_1star_residual.fits", s1["residual"].astype(np.float32), overwrite=True)
 
@@ -371,9 +391,9 @@ def _run_dither(lib, d, row, dither_dir, psf, background, settings, clean_previo
     chi2_2s_pure = pure_chi2(lib, model_2s, image, aper)
     chi2_3s_pure = pure_chi2(lib, model_3s, image, aper)
 
-    # 1-star again with the 2-star fitted sky subtracted (same method as s1), and a least-squares
+    # cg() 1-star fit with the 2-star fitted sky subtracted, and a least-squares
     # 1-star fit with the sky fixed to the same value, for reference
-    s1_sky2 = fit_1star(lib, image, psf, h_s, sol2["sky"], aper)
+    s1_sky2 = fit_1star_cg(lib, image, psf, h_s, sol2["sky"], aper)
     lib.set_globals(image, psf, settings, prep["gain"], prep["ron"])
     s1_lsq = pc.fit_1star_lsq(lib.lib, image, psf, h_s, aper, sol2["sky"], (sol2["xcg"], sol2["ycg"], sol2["tf"]))
     lib.set_globals(image, psf, settings, prep["gain"], prep["ron"])
@@ -382,13 +402,16 @@ def _run_dither(lib, d, row, dither_dir, psf, background, settings, clean_previo
 
     n_pix = count_aperture_pixels(image.shape[1], image.shape[0], aper, aper)
     with contextlib.redirect_stdout(io.StringIO()):     # its warnings become fit warnings below
-        table, lrt = compare_models({"1star": {"chi2": s1["chi2"], "k": 3},
+        table, lrt = compare_models({"1star": {"chi2": s1["chi2"], "k": 4},
                                      "2star": {"chi2": chi2_2s_pure, "k": 7},
                                      "3star": {"chi2": chi2_3s_pure, "k": 10}}, n_pix)
     bic = dict(zip(table["model"], table["BIC"]))
 
     geo = sky_geometry(row, prep, star_par2, star_par3, s1["xcg"], s1["ycg"])
     warnings = fit_warnings(settings, sol2, sol3, chi2_2s_pure, chi2_3s_pure, chi2_1s=s1["chi2"])
+    if not s1["success"] or s1["at_bound"]:
+        warnings.append("1-star least-squares fit " + ("did not converge" if not s1["success"] else
+                                                      f"at the bound of {', '.join(s1['at_bound'])}"))
 
     summary = {
         "dither": d, "quad": row["quad"], "mjd": float(row["MJD-OBS"]),
@@ -396,12 +419,12 @@ def _run_dither(lib, d, row, dither_dir, psf, background, settings, clean_previo
         "cutout_centre_x": prep["ix"], "cutout_centre_y": prep["iy"],
         "cutout_shift_x": prep["shift_px"][0], "cutout_shift_y": prep["shift_px"][1],
         "target_offset_x": prep["dx_t"], "target_offset_y": prep["dy_t"],
-        "chi2_1s": s1["chi2"], "tf_1s": s1["tf"], "xcg_1s": s1["xcg"], "ycg_1s": s1["ycg"],
+        "chi2_1s": s1["chi2"], "tf_1s": s1["tf"], "xcg_1s": s1["xcg"], "ycg_1s": s1["ycg"], "sky_1s": s1["sky"],
         "chi2_2s": chi2_2s_pure, "xcg_2s": sol2["xcg"], "ycg_2s": sol2["ycg"], "tf_2s": sol2["tf"],
         "theta_2s": sol2["theta"], "distance_2s": sol2["distance"], "ratio_2s": sol2["ratio"],
         "sky_2s": sol2["sky"],
         "chi2_3s": chi2_3s_pure, **{f"{k}_3s": v for k, v in sol3.items() if k != "chi2"},
-        "redchi2_1s": s1["chi2"] / (n_pix - 3), "redchi2_2s": chi2_2s_pure / (n_pix - 7),
+        "redchi2_1s": s1["chi2"] / (n_pix - 4), "redchi2_2s": chi2_2s_pure / (n_pix - 7),
         "redchi2_3s": chi2_3s_pure / (n_pix - 10),
         "dBIC_1s_2s": bic["1star"] - bic["2star"], "dBIC_2s_3s": bic["2star"] - bic["3star"],
         "chi2_1s_sky2": s1_sky2["chi2"], "redchi2_1s_sky2": s1_sky2["chi2"] / (n_pix - 3),
@@ -417,6 +440,6 @@ def _run_dither(lib, d, row, dither_dir, psf, background, settings, clean_previo
     ep.save_json(os.path.join(dither_dir, f"{name}_summary.json"),
                  {**summary, "config": prep["config"], "comparison": table.to_dict(orient="records"),
                   "lrt": lrt.to_dict(orient="records"), "third_star_guess": diag["third_star"]})
-    arrays = dict(image=image, model_1s=s1["model"], model_1s_lsq=s1_lsq["model"], model_2s=model_2s, model_3s=model_3s,
+    arrays = dict(image=image, model_1s=s1["model"], star_xy_1s=(s1["xcg"], s1["ycg"]), model_1s_lsq=s1_lsq["model"], model_2s=model_2s, model_3s=model_3s,
                   star_par2=star_par2, star_par3=star_par3, dx_t=prep["dx_t"], dy_t=prep["dy_t"])
     return dict(summary=summary, arrays=arrays, table=table, lrt=lrt)

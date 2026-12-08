@@ -15,7 +15,7 @@ SHARED_FLAGS = -shared
 
 # Source files
 SRCS = readfits.c writefits.c Image_reconstruction.c \
-       Gravitation_center.c amoeba.c amotry.c Spline_functions.c \
+       Gravitation_center.c amoeba.c Spline_functions.c \
        python_functions.c
 
 EXEC_SRCS = main.c

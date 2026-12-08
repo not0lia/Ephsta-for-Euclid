@@ -63,8 +63,6 @@ void Residuals_3star_python(double *parms, double *im_obs, int width, double *ps
 
 int Fitting_constraints(double tfr_fit, double cgx_fit, double cgy_fit, double fstar2, double tf);
 /* ***************** Minimisation functions ******************/
-double amotry(double **p, double *y, double *psum, int ndim,
-	double (*funk)(double *), int ihi, double fac);
 void amoeba(double **p, double y[], int ndim, double ftol,
 	double (*funk)(double []), int *nfunk);
 /********************* Interpolation *************************/

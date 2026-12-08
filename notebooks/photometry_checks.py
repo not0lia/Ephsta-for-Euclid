@@ -9,6 +9,9 @@ Checks added to notebook 1:
    aperture radius (aper_rad) used by cg() and by the chi2 is appropriate.
 3. fit_1star_lsq: a least-squares 1-star fit with the sky fixed to a given
    value (e.g. the 2-star fitted sky).
+4. fit_1star_free_sky: the least-squares 1-star fit with the sky free
+   (photocentre, total flux and sky), as for the 1-star fits of the
+   simulations; the 1-star fit of notebook 1.
 
 Noise model. The extractor's rms maps are exactly
     rms = sqrt(sci * GAIN + RDNOISE^2) / GAIN        (ADU)
@@ -349,3 +352,71 @@ def fit_1star_lsq(ephsta, image, psf, h_s, aper_rad, sky, x0):
     ephsta.Im_reconstruction_psf(star_par.ctypes.data_as(DoublePtr), model.ctypes.data_as(DoublePtr), 0)
     return dict(chi2=float(np.sum(r.fun ** 2)), xcg=float(xcg), ycg=float(ycg), tf=float(tf), model=model,
                 residual=img - model, success=bool(r.success))
+
+
+# ---------------------------------------------------------------------------
+# 4. 1-star least-squares fit with the sky free
+# ---------------------------------------------------------------------------
+
+def fit_1star_free_sky(ephsta, image, psf, h_s, aper_rad, x0, xy_window=None):
+    """
+    1-star least-squares (TRF) fit of (xcg, ycg, tf, sky): photocentre, total
+    flux and sky are all free, as in the 1-star fits of the simulations. Same
+    residuals, noise model (variance from the observed image) and aperture as
+    the 2- and 3-star fits (Residuals_2star_python with flux ratio 0,
+    gain/ron from the library globals), so its chi2 is directly comparable
+    with theirs. Penalty-free.
+
+    x0 = (xcg, ycg, tf, sky), e.g. the cg() photocentre and aperture flux of
+    the sky-subtracted cutout and the background estimate.
+    xy_window : the photocentre is kept within +-xy_window px of the cutout
+        centre (default: aper_rad).
+    Returns dict(chi2, xcg, ycg, tf, sky, model, residual, success, nfev,
+    at_bound): model is the full (2*h_s+1) model including the sky.
+
+    Note: Residuals_2star_python sets the library globals psf, psf2, psf_wh,
+    h_s and sub_width_global to this call's values.
+    """
+    ephsta.Residuals_2star_python.argtypes = [DoublePtr, DoublePtr, ctypes.c_int, DoublePtr, DoublePtr,
+                                              ctypes.c_int, ctypes.c_int, ctypes.c_double, ctypes.c_double,
+                                              DoublePtr]
+    ephsta.Residuals_2star_python.restype = None
+    img = np.ascontiguousarray(image, dtype=np.float64)
+    p = np.ascontiguousarray(psf, dtype=np.float64)
+    w = img.shape[1]
+    out = np.zeros(w * w)
+
+    def res(x):
+        parms = np.array([x[0], x[1], x[2], 0.0, 0.0, 0.0])
+        ephsta.Residuals_2star_python(parms.ctypes.data_as(DoublePtr), img.ctypes.data_as(DoublePtr), w,
+                                      p.ctypes.data_as(DoublePtr), p.ctypes.data_as(DoublePtr), p.shape[0], h_s,
+                                      float(x[3]), float(aper_rad), out.ctypes.data_as(DoublePtr))
+        return out.copy()
+
+    win = float(aper_rad if xy_window is None else xy_window)
+    x0 = np.array(x0, float)
+    tf_hi = max(10.0 * abs(x0[2]), 10.0 * np.abs(img - np.median(img)).sum(), 1.0)
+    lower = np.array([-win, -win, 0.0, -np.inf])
+    upper = np.array([win, win, tf_hi, np.inf])
+    # least_squares needs the start strictly inside the bounds
+    x0[0] = np.clip(x0[0], -0.999 * win, 0.999 * win)
+    x0[1] = np.clip(x0[1], -0.999 * win, 0.999 * win)
+    x0[2] = np.clip(x0[2], 1.0, 0.999 * tf_hi)
+    r = least_squares(res, x0, bounds=(lower, upper), method="trf",
+                      x_scale=np.array([0.1, 0.1, max(abs(x0[2]), 1.0) * 0.01, 1.0]))
+    xcg, ycg, tf, sky = r.x
+    res(r.x)                              # leave the globals set for this solution
+    ephsta.Param_equations.argtypes = [ctypes.c_double] * 6 + [DoublePtr]
+    ephsta.Param_equations.restype = None
+    ephsta.Im_reconstruction_psf.argtypes = [DoublePtr, DoublePtr, ctypes.c_int]
+    ephsta.Im_reconstruction_psf.restype = None
+    star_par = np.zeros(7)
+    ephsta.Param_equations(xcg, ycg, tf, 0.0, 0.0, 0.0, star_par.ctypes.data_as(DoublePtr))
+    star_par[6] = sky
+    model = np.zeros_like(img)
+    ephsta.Im_reconstruction_psf(star_par.ctypes.data_as(DoublePtr), model.ctypes.data_as(DoublePtr), 0)
+    names = ("xcg", "ycg", "tf", "sky")
+    at_bound = [n for n, v, lo, hi in zip(names, r.x, lower, upper)
+                if np.isfinite(lo) and (abs(v - lo) < 1e-6 * max(hi - lo, 1.0) or abs(v - hi) < 1e-6 * max(hi - lo, 1.0))]
+    return dict(chi2=float(np.sum(r.fun ** 2)), xcg=float(xcg), ycg=float(ycg), tf=float(tf), sky=float(sky),
+                model=model, residual=img - model, success=bool(r.success), nfev=int(r.nfev), at_bound=at_bound)
